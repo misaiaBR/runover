@@ -1,0 +1,99 @@
+name: Daily PR merge
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: daily-pr-merge
+  cancel-in-progress: false
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge eligible pull requests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          prs="$(gh pr list \
+            --repo "$GH_REPO" \
+            --state open \
+            --base main \
+            --limit 1000 \
+            --json number \
+            --jq '.[].number')"
+
+          failures=0
+          while IFS= read -r number; do
+            [[ -n "$number" ]] || continue
+
+            details="$(gh pr view "$number" \
+              --repo "$GH_REPO" \
+              --json state,baseRefName,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup \
+              --jq '[
+                .state,
+                .baseRefName,
+                .isDraft,
+                .mergeable,
+                .mergeStateStatus,
+                (.reviewDecision // "NONE"),
+                ([.statusCheckRollup[]? | (.conclusion // .state // "PENDING")]
+                  | all(. == "SUCCESS" or . == "NEUTRAL" or . == "SKIPPED"))
+              ] | @tsv')"
+            IFS=$'\t' read -r state base_branch is_draft mergeable merge_state review_decision checks_ok <<< "$details"
+
+            if [[ "$state" != "OPEN" || "$base_branch" != "main" ]]; then
+              echo "::notice title=PR #$number skipped::The pull request is no longer open against main."
+              continue
+            fi
+
+            if [[ "$is_draft" == "true" ]]; then
+              echo "::notice title=PR #$number skipped::Draft pull requests are not merged."
+              continue
+            fi
+
+            if [[ "$review_decision" == "CHANGES_REQUESTED" || "$review_decision" == "REVIEW_REQUIRED" ]]; then
+              echo "::notice title=PR #$number skipped::Review requirements are not satisfied."
+              continue
+            fi
+
+            if [[ "$merge_state" == "BEHIND" ]]; then
+              if [[ "$mergeable" != "MERGEABLE" ]]; then
+                echo "::notice title=PR #$number skipped::The branch is behind and GitHub did not confirm it can be updated."
+                continue
+              fi
+
+              if gh pr update-branch "$number" --repo "$GH_REPO"; then
+                echo "::notice title=PR #$number updated::Updated from main; checks must pass before a later merge."
+              else
+                echo "::error title=PR #$number update failed::Could not update the branch from main."
+                failures=1
+              fi
+              continue
+            fi
+
+            if [[ "$checks_ok" != "true" ]]; then
+              echo "::notice title=PR #$number skipped::At least one check is pending or unsuccessful."
+              continue
+            fi
+
+            if [[ "$mergeable" != "MERGEABLE" || "$merge_state" != "CLEAN" ]]; then
+              echo "::notice title=PR #$number skipped::GitHub reports the pull request is not ready to merge."
+              continue
+            fi
+
+            if gh pr merge "$number" --repo "$GH_REPO" --merge; then
+              echo "::notice title=PR #$number merged::Merged with a merge commit."
+            else
+              echo "::error title=PR #$number merge failed::GitHub refused the merge; inspect the run log."
+              failures=1
+            fi
+          done <<< "$prs"
+
+          exit "$failures"
